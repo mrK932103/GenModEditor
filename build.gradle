@@ -7,7 +7,29 @@ android {
         applicationId 'com.nosirov.bigtool'
         minSdk 23
         targetSdk 33
-        versionCode 50
-        versionName '5.0.0'
+        versionCode 52
+        versionName '5.0.2'
+    }
+
+    // Release signing is configured by Codemagic (android_signing in codemagic.yaml),
+    // which exports CM_KEYSTORE_PATH, CM_KEYSTORE_PASSWORD, CM_KEY_ALIAS, CM_KEY_PASSWORD.
+    // Without these variables the release build stays unsigned, and debug builds are unaffected.
+    signingConfigs {
+        release {
+            if (System.getenv('CM_KEYSTORE_PATH')) {
+                storeFile file(System.getenv('CM_KEYSTORE_PATH'))
+                storePassword System.getenv('CM_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('CM_KEY_ALIAS')
+                keyPassword System.getenv('CM_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (System.getenv('CM_KEYSTORE_PATH')) {
+                signingConfig signingConfigs.release
+            }
+        }
     }
 }
