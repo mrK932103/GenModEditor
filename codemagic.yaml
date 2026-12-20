@@ -18,10 +18,13 @@ workflows:
     max_build_duration: 60
     environment:
       java: 11
+      android_signing:
+        # Name of the keystore uploaded in Codemagic: Team settings -> Code signing identities -> Android keystores.
+        - generals_release_key
     scripts:
       - name: Generate Gradle wrapper
         script: gradle wrapper --gradle-version 7.5.1
-      - name: Build release APK
+      - name: Build signed release APK
         script: ./gradlew assembleRelease
     artifacts:
       - build/outputs/apk/release/*.apk
