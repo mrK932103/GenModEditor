@@ -39,17 +39,28 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.FilterInputStream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedOutputStream;
 
 /**
- * Thin, reliable file-transport layer for the Generals Mod Editor WebView.
+ * Generals Mod Editor: file transport between the WebView editor and Android storage.
  *
- * Every save is a SINGLE synchronous write of the COMPLETE final byte buffer
- * (openOutputStream -> write(all bytes) -> close) done entirely on the Java side.
- * This avoids the failure mode of the browser File System Access API, where
- * createWritable() truncates the target file immediately and an unrelated JS
- * error occurring before the final write+close can leave a 0-byte file.
- *
- * All file content crosses the JS bridge as base64 in a single call.
+ * Archive I/O rules:
+ *  - Nothing is read into RAM whole. Entries are streamed in 1 MB blocks, and the WebView
+ *    receives an archive entry in bounded chunks instead of one large base64 string.
+ *  - All heavy work runs on one background thread ("BIG-IO"). The UI never blocks, and two
+ *    archive jobs never run at the same time. Jobs work on an immutable snapshot of the archive.
+ *  - Saving: the new archive is built in private staging, verified (header, layout, names,
+ *    sizes, CRC32), then exported and verified again. Storage Access Framework cannot rename
+ *    files, so an in-place save rewrites the destination after a verified staged copy exists;
+ *    if that rewrite fails, the verified copy is kept in app storage and its path is reported.
+ *  - Extraction stages each entry in the app cache, checks it, then exports it via SAF.
  */
 public class MainActivity extends Activity {
 
@@ -151,35 +162,76 @@ public class MainActivity extends Activity {
     private static final int REQ_EXTRACT_ONE = 7;
     private static final int REQ_EXTRACT_ALL_DEST = 8;
 
-    private static final long MAX_RECOMMENDED_BYTES = 180L * 1024 * 1024;
+    /** Block size for every stream copy. Never more than this is held in RAM for copying. */
+    private static final int COPY_BUF = 1024 * 1024;
+    /** Largest chunk the WebView bridge carries per call. */
+    private static final int CHUNK_MAX = 8 * 1024 * 1024;
+    /** Free space that must remain after staging an archive or an entry. */
+    private static final long SPACE_RESERVE = 16L * 1024 * 1024;
+    private static final String STAGE_DIR = "staging";
+    /** Staged copies left behind by a failed export are removed after this age. */
+    private static final long STAGE_KEEP_MS = 7L * 24 * 60 * 60 * 1000;
+
+    /** Single background thread for all archive and file jobs. */
+    private final ExecutorService ioPool = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "BIG-IO");
+            t.setDaemon(true);
+            return t;
+        }
+    });
 
     private WebView webView;
-    private Uri currentBigUri;
+    /** Replaced as a whole after a successful open or save. Never mutated in place. */
+    private volatile Uri currentBigUri;
+    private volatile List<BigEntry> currentBigIndex = new ArrayList<>();
+    private volatile String currentBigMagic = "BIGF";
+    private volatile long currentBigTotal = 0;
+    private volatile long currentBigDataStart = 16;
+
     private Uri currentTextUri;
     private String pendingTextKind = "";
     private byte[] pendingSaveBytes;
     private String pendingBigManifest;
-    private String pendingBigSaveAsName;
-    private Uri pendingBigSourceUri;
+    private Source pendingBigSource;
     private List<PendingItem> pendingExtractAll;
+    /** Single-entry extraction waiting for a destination file (index -1 = none). */
+    private int pendingExtractIndex = -1;
+    private Source pendingExtractSource;
     private boolean pageReady = false;
 
-    private static class BigEntry {
-        String name;
-        long offset;
-        long size;
-        BigEntry(String n, long o, long s) { name=n; offset=o; size=s; }
-    }
-    private List<BigEntry> currentBigIndex = new ArrayList<>();
-    private String currentBigMagic = "BIGF";
-    private long currentBigTotal = 0;
-    private long currentBigDataStart = 16;
+    private interface IoTask { void go() throws Exception; }
 
+    private static class BigEntry {
+        final String name; final long offset; final long size;
+        BigEntry(String n, long o, long s) { name = n; offset = o; size = s; }
+    }
+
+    /** Immutable snapshot of the archive a job works on. Jobs never read the live fields. */
+    private static final class Source {
+        final Uri uri; final List<BigEntry> index; final String magic;
+        Source(Uri u, List<BigEntry> i, String m) { uri = u; index = i; magic = m; }
+    }
+
+    private static final class ParsedIndex {
+        String magic; long total; long dataStart; long indexEnd; List<BigEntry> entries;
+    }
 
     private static class PendingItem {
         String relPath; byte[] data; int bigIndex = -1;
         PendingItem(String p, byte[] d) { relPath = p; data = d; }
         PendingItem(String p, int idx) { relPath = p; bigIndex = idx; }
+    }
+
+    /** Closes the ParcelFileDescriptor that owns the stream's file descriptor. */
+    private static final class PfdInputStream extends FilterInputStream {
+        private final ParcelFileDescriptor pfd;
+        PfdInputStream(InputStream in, ParcelFileDescriptor pfd) { super(in); this.pfd = pfd; }
+        @Override public void close() throws IOException {
+            try { super.close(); } finally {
+                try { pfd.close(); } catch (IOException ignored) { }
+            }
+        }
     }
 
     @Override
@@ -385,340 +437,628 @@ public class MainActivity extends Activity {
         if (pageReady) handleViewIntent(intent);
     }
 
-    private int readU32BE(byte[] h, int p) {
-        return ((h[p]&255)<<24)|((h[p+1]&255)<<16)|((h[p+2]&255)<<8)|(h[p+3]&255);
+    private static int readU32BE(byte[] h, int p) {
+        return ((h[p] & 255) << 24) | ((h[p + 1] & 255) << 16) | ((h[p + 2] & 255) << 8) | (h[p + 3] & 255);
     }
 
-    private int readU32LE(byte[] h, int p) {
-        return (h[p]&255)|((h[p+1]&255)<<8)|((h[p+2]&255)<<16)|((h[p+3]&255)<<24);
+    private static int readU32LE(byte[] h, int p) {
+        return (h[p] & 255) | ((h[p + 1] & 255) << 8) | ((h[p + 2] & 255) << 16) | ((h[p + 3] & 255) << 24);
     }
 
-    private byte[] readExactly(InputStream in, int len) throws Exception {
-        byte[] b = new byte[len]; int p=0;
-        while (p<len) { int n=in.read(b,p,len-p); if(n<0) throw new Exception("Неожиданный конец файла"); p+=n; }
+    private static void putU32BE(byte[] b, int p, long v) {
+        b[p] = (byte) (v >>> 24); b[p + 1] = (byte) (v >>> 16); b[p + 2] = (byte) (v >>> 8); b[p + 3] = (byte) v;
+    }
+
+    private static void putU32LE(byte[] b, int p, long v) {
+        b[p] = (byte) v; b[p + 1] = (byte) (v >>> 8); b[p + 2] = (byte) (v >>> 16); b[p + 3] = (byte) (v >>> 24);
+    }
+
+    private static byte[] readExactly(InputStream in, int len) throws IOException {
+        byte[] b = new byte[len];
+        int p = 0;
+        while (p < len) {
+            int n = in.read(b, p, len - p);
+            if (n < 0) throw new IOException("Неожиданный конец файла");
+            p += n;
+        }
         return b;
     }
 
-    private long skipFully(InputStream in, long n) throws Exception {
-        long left=n;
-        while(left>0){ long k=in.skip(left); if(k>0){left-=k;continue;} int x=in.read(); if(x<0) throw new Exception("Не удалось перейти к данным BIG"); left--; }
-        return n;
+    private static void skipFully(InputStream in, long n) throws IOException {
+        long left = n;
+        while (left > 0) {
+            long k = in.skip(left);
+            if (k > 0) { left -= k; continue; }
+            if (in.read() < 0) throw new IOException("Не удалось перейти к данным BIG");
+            left--;
+        }
     }
 
-    private List<BigEntry> readBigIndex(Uri uri) throws Exception {
-        currentBigIndex.clear();
-        ContentResolver cr=getContentResolver();
-        InputStream in=cr.openInputStream(uri); if(in==null) throw new Exception("Не удалось открыть BIG");
-        try {
-            byte[] h=readExactly(in,16);
-            currentBigMagic=new String(h,0,4,"US-ASCII");
-            if(!"BIGF".equals(currentBigMagic)&&!"BIG4".equals(currentBigMagic)) throw new Exception("Это не BIGF/BIG4 архив");
-            // BIGF/BIG4: archive size is little-endian; count and index offset are big-endian.
-            long headerTotal=readU32LE(h,4)&0xffffffffL;
-            long count=readU32BE(h,8)&0xffffffffL;
-            long dataStart=readU32BE(h,12)&0xffffffffL;
-            long actualTotal=headerTotal;
-            try {
-                ParcelFileDescriptor sf=cr.openFileDescriptor(uri,"r");
-                if(sf!=null){ actualTotal=sf.getStatSize()>0?sf.getStatSize():headerTotal; sf.close(); }
-            } catch(Exception ignored) {}
-            if(count>200000 || dataStart<16 || dataStart>actualTotal) throw new Exception("Повреждённый индекс BIG");
-            currentBigTotal=actualTotal;
-            currentBigDataStart=dataStart;
-            for(int i=0;i<count;i++){
-                byte[] eh=readExactly(in,8);
-                long off=readU32BE(eh,0)&0xffffffffL, len=readU32BE(eh,4)&0xffffffffL;
-                ByteArrayOutputStream nb=new ByteArrayOutputStream();
-                int c; while((c=in.read())>0) nb.write(c); if(c<0) throw new Exception("Повреждённое имя файла");
-                String name=new String(nb.toByteArray(),"UTF-8").replace('\\','/');
-                if(off<0 || len<0 || off>actualTotal || len>actualTotal-off) throw new Exception("Данные файла выходят за пределы архива");
-                currentBigIndex.add(new BigEntry(name,off,len));
+    /** Parses the BIGF/BIG4 header and index. Pure: touches no fields, so it is safe on any thread. */
+    private static ParsedIndex parseBigIndex(InputStream raw, long sizeHint) throws IOException {
+        BufferedInputStream in = new BufferedInputStream(raw, 64 * 1024);
+        byte[] h = readExactly(in, 16);
+        String magic = new String(h, 0, 4, "US-ASCII");
+        if (!"BIGF".equals(magic) && !"BIG4".equals(magic)) throw new IOException("Это не BIGF/BIG4 архив");
+        // Archive size is little-endian; count and index offset are big-endian.
+        long headerTotal = readU32LE(h, 4) & 0xffffffffL;
+        long count = readU32BE(h, 8) & 0xffffffffL;
+        long dataStart = readU32BE(h, 12) & 0xffffffffL;
+        long total = sizeHint > 0 ? sizeHint : headerTotal;
+        if (count > 200000 || dataStart < 16 || dataStart > total) throw new IOException("Повреждённый индекс BIG");
+
+        List<BigEntry> list = new ArrayList<>();
+        long pos = 16;
+        for (long i = 0; i < count; i++) {
+            byte[] eh = readExactly(in, 8);
+            long off = readU32BE(eh, 0) & 0xffffffffL;
+            long len = readU32BE(eh, 4) & 0xffffffffL;
+            ByteArrayOutputStream nb = new ByteArrayOutputStream();
+            int c;
+            while ((c = in.read()) > 0) {
+                nb.write(c);
+                if (nb.size() > 4096) throw new IOException("Слишком длинное имя файла в BIG");
             }
-            return currentBigIndex;
-        } finally { in.close(); }
+            if (c < 0) throw new IOException("Повреждённое имя файла");
+            String name = new String(nb.toByteArray(), "UTF-8").replace('\\', '/');
+            if (name.isEmpty()) throw new IOException("Пустое имя файла в BIG");
+            if (off < 0 || len < 0 || off > total || len > total - off) {
+                throw new IOException("Данные файла выходят за пределы архива: " + name);
+            }
+            list.add(new BigEntry(name, off, len));
+            pos += 8 + nb.size() + 1;
+        }
+        ParsedIndex p = new ParsedIndex();
+        p.magic = magic;
+        p.total = total;
+        p.dataStart = dataStart;
+        p.indexEnd = pos;
+        p.entries = list;
+        return p;
+    }
+
+    private long queryUriSize(Uri uri) {
+        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
+            return pfd == null ? -1 : pfd.getStatSize();
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private ParsedIndex readIndexFromUri(Uri uri) throws IOException {
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new IOException("Не удалось открыть BIG");
+        try {
+            return parseBigIndex(in, queryUriSize(uri));
+        } finally {
+            in.close();
+        }
+    }
+
+    /** Opens an archive and makes it the current one. Call on the background thread. */
+    private List<BigEntry> readBigIndex(Uri uri) throws IOException {
+        ParsedIndex p = readIndexFromUri(uri);
+        currentBigIndex = p.entries;
+        currentBigMagic = p.magic;
+        currentBigTotal = p.total;
+        currentBigDataStart = p.dataStart;
+        return p.entries;
     }
 
     private String bigIndexJson(List<BigEntry> list) {
-        StringBuilder j=new StringBuilder("[");
-        for(int i=0;i<list.size();i++){
-            if(i>0)j.append(','); BigEntry e=list.get(i);
+        StringBuilder j = new StringBuilder("[");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) j.append(',');
+            BigEntry e = list.get(i);
             j.append("{\"name\":").append(jsonStr(e.name)).append(",\"offset\":").append(e.offset)
              .append(",\"size\":").append(e.size).append(",\"index\":").append(i).append('}');
         }
         return j.append(']').toString();
     }
 
-    private InputStream openBigRange(Uri sourceUri, long offset) throws Exception {
-        ParcelFileDescriptor pfd=getContentResolver().openFileDescriptor(sourceUri,"r");
-        if(pfd==null) throw new Exception("Не удалось открыть исходный BIG");
+    private Source currentSource() {
+        return new Source(currentBigUri, currentBigIndex, currentBigMagic);
+    }
+
+    private void takePermission(Uri uri, boolean readWrite) {
+        int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | (readWrite ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0);
+        try { getContentResolver().takePersistableUriPermission(uri, flags); } catch (Exception ignored) { }
+    }
+
+    /**
+     * Opens a stream positioned at {@code offset}. Seekable files use the channel directly.
+     * Non-seekable providers are reopened and skipped forward instead.
+     */
+    private InputStream openBigRange(Uri sourceUri, long offset) throws IOException {
+        ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(sourceUri, "r");
+        if (pfd == null) throw new IOException("Не удалось открыть исходный BIG");
+        FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
         try {
-            FileInputStream fis=new FileInputStream(pfd.getFileDescriptor());
+            fis.getChannel().position(offset);
+            return new PfdInputStream(fis, pfd);
+        } catch (IOException seekFail) {
+            try { fis.close(); } catch (IOException ignored) { }
+            try { pfd.close(); } catch (IOException ignored) { }
+            ParcelFileDescriptor pfd2 = getContentResolver().openFileDescriptor(sourceUri, "r");
+            if (pfd2 == null) throw new IOException("Не удалось открыть исходный BIG");
+            InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pfd2);
             try {
-                fis.getChannel().position(offset);
-                pfd=null;
-                return fis;
-            } catch(Exception seekFail) {
-                try { fis.close(); } catch(Exception ignored) {}
-                InputStream in=new ParcelFileDescriptor.AutoCloseInputStream(pfd);
-                pfd=null;
-                skipFully(in,offset);
-                return in;
+                skipFully(in, offset);
+            } catch (IOException e) {
+                in.close();
+                throw e;
             }
-        } finally { if(pfd!=null) pfd.close(); }
+            return in;
+        }
     }
 
-    private byte[] readBigEntryBytes(int index) throws Exception {
-        if(index<0||index>=currentBigIndex.size()) throw new Exception("Неверный индекс BIG");
-        BigEntry e=currentBigIndex.get(index);
-        if(e.size>256L*1024*1024) throw new Exception("Файл внутри BIG слишком большой для редактора WebView ("+(e.size/1024/1024)+" МБ)");
-        InputStream in=openBigRange(currentBigUri,e.offset);
-        try { return readExactly(in,(int)e.size); } finally { in.close(); }
-    }
-
-    private void copyBigEntry(OutputStream out, int index, Uri sourceUri) throws Exception {
-        if(index<0 || index>=currentBigIndex.size()) throw new Exception("Неверный индекс BIG");
-        BigEntry e=currentBigIndex.get(index);
-        InputStream in=openBigRange(sourceUri,e.offset);
+    /** Reads one bounded chunk of an entry. The result never exceeds CHUNK_MAX bytes. */
+    private byte[] readEntryRange(Source src, int index, int offset, int length) throws IOException {
+        if (src.uri == null) throw new IOException("Архив не открыт");
+        if (index < 0 || index >= src.index.size()) throw new IOException("Неверный индекс BIG");
+        if (offset < 0 || length < 0 || length > CHUNK_MAX) throw new IOException("Неверный диапазон чтения");
+        BigEntry e = src.index.get(index);
+        if ((long) offset > e.size || (long) length > e.size - offset) throw new IOException("Диапазон выходит за пределы файла");
+        InputStream in = openBigRange(src.uri, e.offset + offset);
         try {
-            byte[] buf=new byte[1024*1024];
-            long left=e.size;
-            while(left>0){
-                int want=(int)Math.min(buf.length,left);
-                int n=in.read(buf,0,want);
-                if(n<0) throw new Exception("Неожиданный конец BIG: "+e.name);
-                if(n==0) continue;
-                out.write(buf,0,n);
-                left-=n;
+            return readExactly(in, length);
+        } finally {
+            in.close();
+        }
+    }
+
+    /** Streams one whole entry to {@code out} in COPY_BUF blocks. */
+    private void copyBigEntry(OutputStream out, Source src, int index) throws IOException {
+        if (index < 0 || index >= src.index.size()) throw new IOException("Неверный индекс BIG");
+        BigEntry e = src.index.get(index);
+        InputStream in = openBigRange(src.uri, e.offset);
+        try {
+            byte[] buf = new byte[COPY_BUF];
+            long left = e.size;
+            while (left > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n < 0) throw new IOException("Неожиданный конец BIG: " + e.name);
+                out.write(buf, 0, n);
+                left -= n;
             }
         } finally {
             in.close();
         }
     }
 
-    private byte[] b64(String s) { return Base64.decode(s,Base64.DEFAULT); }
+    private byte[] b64(String s) { return Base64.decode(s, Base64.DEFAULT); }
 
-    private boolean manifestMatchesOriginal(org.json.JSONArray arr) throws Exception {
-        if (currentBigUri == null || arr.length() != currentBigIndex.size()) return false;
+    /** True only when the manifest describes the archive exactly as it is on disk. */
+    private boolean manifestMatchesOriginal(org.json.JSONArray arr, Source src) throws org.json.JSONException {
+        if (src.uri == null || arr.length() != src.index.size()) return false;
         for (int i = 0; i < arr.length(); i++) {
             org.json.JSONObject o = arr.getJSONObject(i);
             if (o.optBoolean("modified", false)) return false;
-            int oldIndex = o.optInt("index", -1);
-            if (oldIndex != i) return false;
-            BigEntry old = currentBigIndex.get(i);
+            if (o.optInt("index", -1) != i) return false;
+            BigEntry old = src.index.get(i);
             if (!old.name.equals(o.getString("name"))) return false;
             if (old.size != o.getLong("size")) return false;
         }
         return true;
     }
 
-    private void copyUriToFile(Uri sourceUri, File dst) throws Exception {
+    private static CheckedOutputStream newCrcOut(File f) throws IOException {
+        return new CheckedOutputStream(new BufferedOutputStream(new FileOutputStream(f), COPY_BUF), new CRC32());
+    }
+
+    /** Copies a SAF document into a private file. Returns the CRC32 of the bytes written. */
+    private long copyUriToFile(Uri sourceUri, File dst) throws IOException {
         InputStream in = getContentResolver().openInputStream(sourceUri);
-        if (in == null) throw new Exception("Не удалось открыть исходный BIG");
+        if (in == null) throw new IOException("Не удалось открыть исходный BIG");
+        CheckedOutputStream out = newCrcOut(dst);
         try {
-            OutputStream out = new FileOutputStream(dst);
+            byte[] buf = new byte[COPY_BUF];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            out.close();
+            in.close();
+        }
+        return out.getChecksum().getValue();
+    }
+
+    /** Streams a private file out to a SAF destination. Truncation happens when the stream opens. */
+    private void copyFileToUri(File src, Uri outUri) throws IOException {
+        OutputStream dest = getContentResolver().openOutputStream(outUri, "wt");
+        if (dest == null) throw new IOException("Не удалось открыть файл для записи");
+        try {
+            InputStream in = new BufferedInputStream(new FileInputStream(src), COPY_BUF);
             try {
-                byte[] buf = new byte[1024 * 1024];
+                byte[] buf = new byte[COPY_BUF];
                 int n;
-                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-                out.flush();
-            } finally { out.close(); }
-        } finally { in.close(); }
-    }
-
-    private void copyTempToUri(File tmp, Uri outUri) throws Exception {
-        ContentResolver cr = getContentResolver();
-        OutputStream dest = cr.openOutputStream(outUri, "wt");
-        if (dest == null) throw new Exception("Не удалось открыть файл для записи");
-        try {
-            InputStream src = new FileInputStream(tmp);
-            try {
-                byte[] buf = new byte[1024 * 1024];
-                int n;
-                while ((n = src.read(buf)) != -1) dest.write(buf, 0, n);
-                dest.flush();
-            } finally { src.close(); }
-        } finally { dest.close(); }
-    }
-
-    private void saveBigStreaming(final Uri outUri, final org.json.JSONArray arr) throws Exception {
-        saveBigStreaming(outUri, arr, currentBigUri);
-    }
-
-    private void saveBigStreaming(final Uri outUri, final org.json.JSONArray arr, final Uri sourceUri) throws Exception {
-        // Do all heavy I/O off the WebView/UI thread. A 1.4+ GB BIG can take a
-        // long time to rebuild/copy and must never freeze the menu or Activity.
-        new Thread(new Runnable() {
-            @Override public void run() {
-                File tmp = null;
-                try {
-                    saveLog("SAVE START | destination=" + String.valueOf(outUri) + " | source=" + String.valueOf(sourceUri) + " | entries=" + arr.length());
-                    tmp = File.createTempFile("genmod_", ".big.tmp", getCacheDir());
-                    saveLog("TEMP CREATED | " + tmp.getAbsolutePath());
-
-                    // If absolutely nothing in the archive changed, preserve the
-                    // original BIG byte-for-byte. This keeps its exact original
-                    // size, padding and layout and is the safest possible save.
-                    if (sourceUri != null && manifestMatchesOriginal(arr)) {
-                        saveLog("SAVE MODE | unchanged archive -> byte-for-byte copy");
-                        copyUriToFile(sourceUri, tmp);
-                    } else {
-                        saveLog("SAVE MODE | rebuild BIG");
-                        buildBigTemp(tmp, arr, sourceUri);
-                    }
-                    saveLog("TEMP READY | bytes=" + tmp.length());
-                    copyTempToUri(tmp, outUri);
-                    saveLog("DESTINATION WRITE COMPLETE | bytes=" + tmp.length());
-                    final String msg = "BIG сохранён";
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        MainActivity.this.run("window.onSaveResult&&window.onSaveResult(true," + jsString(msg) + ")");
-                    }});
-                } catch (final Exception e) {
-                    saveLogException("SAVE FAILED", e);
-                    final String logTail = readSaveLogTail(600);
-                    final String msg = "Ошибка сохранения: " + String.valueOf(e.getMessage()) + (logTail.length()>0 ? "\n\n" + logTail : "");
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        MainActivity.this.run("window.onSaveResult&&window.onSaveResult(false," + jsString(msg) + ")");
-                    }});
-                } finally {
-                    if (tmp != null && tmp.exists()) tmp.delete();
-                }
+                while ((n = in.read(buf)) != -1) dest.write(buf, 0, n);
+            } finally {
+                in.close();
             }
-        }, "BIG-Save").start();
+            dest.flush();
+        } finally {
+            dest.close();
+        }
     }
 
-    private void saveBigStreamingSync(Uri outUri, org.json.JSONArray arr, Uri sourceUri) throws Exception {
-        saveLog("SAVE AS START | destination=" + String.valueOf(outUri) + " | source=" + String.valueOf(sourceUri) + " | entries=" + arr.length());
-        File tmp = File.createTempFile("genmod_", ".big.tmp", getCacheDir());
+    private static long crcOfFile(File f) throws IOException {
+        CRC32 crc = new CRC32();
+        InputStream in = new BufferedInputStream(new FileInputStream(f), COPY_BUF);
         try {
-            if (sourceUri != null && manifestMatchesOriginal(arr)) {
-                saveLog("SAVE AS MODE | unchanged archive -> byte-for-byte copy");
-                copyUriToFile(sourceUri, tmp);
-            } else {
-                saveLog("SAVE AS MODE | rebuild BIG");
-                buildBigTemp(tmp, arr, sourceUri);
-            }
-            saveLog("SAVE AS TEMP READY | bytes=" + tmp.length());
-            copyTempToUri(tmp, outUri);
-            saveLog("SAVE AS COMPLETE | bytes=" + tmp.length());
-        } catch (Exception e) {
-            saveLogException("SAVE AS FAILED", e);
-            throw e;
-        } finally { if (tmp.exists()) tmp.delete(); }
+            byte[] buf = new byte[COPY_BUF];
+            int n;
+            while ((n = in.read(buf)) != -1) crc.update(buf, 0, n);
+        } finally {
+            in.close();
+        }
+        return crc.getValue();
     }
 
-    private void buildBigTemp(File tmp, org.json.JSONArray arr, Uri sourceUri) throws Exception {
+    /** Returns {length, crc32} of a SAF document, read back in full. */
+    private long[] lengthAndCrcOfUri(Uri uri) throws IOException {
+        CRC32 crc = new CRC32();
+        long n = 0;
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new IOException("Не удалось открыть файл для проверки");
+        try {
+            byte[] buf = new byte[COPY_BUF];
+            int r;
+            while ((r = in.read(buf)) != -1) {
+                crc.update(buf, 0, r);
+                n += r;
+            }
+        } finally {
+            in.close();
+        }
+        return new long[] { n, crc.getValue() };
+    }
+
+    /** Checks the staged archive: header, index, names, sizes, layout (rebuilt only), and CRC32. */
+    private void verifyStagedFile(File f, org.json.JSONArray arr, boolean rebuilt, long expectedCrc) throws Exception {
+        long len = f.length();
+        ParsedIndex p;
+        InputStream in = new FileInputStream(f);
+        try {
+            p = parseBigIndex(in, len);
+        } finally {
+            in.close();
+        }
+        if (p.total != len) throw new IOException("Размер файла не совпадает с заголовком BIG");
+        if (p.entries.size() != arr.length()) {
+            throw new IOException("Число записей не совпадает: " + p.entries.size() + " из " + arr.length());
+        }
+        if (rebuilt && p.indexEnd != p.dataStart) throw new IOException("Неверная граница индекса BIG");
+        long pos = p.dataStart;
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject o = arr.getJSONObject(i);
+            BigEntry e = p.entries.get(i);
+            if (!e.name.equals(o.getString("name"))) throw new IOException("Имя записи " + i + " не совпадает");
+            if (e.size != o.getLong("size")) throw new IOException("Размер записи не совпадает: " + e.name);
+            if (rebuilt) {
+                if (e.offset != pos) throw new IOException("Нарушена раскладка данных: " + e.name);
+                pos += e.size;
+            }
+        }
+        if (rebuilt && pos != len) throw new IOException("Лишние байты в конце архива");
+        if (crcOfFile(f) != expectedCrc) {
+            throw new IOException("Контрольная сумма не совпадает: данные повреждены при записи на диск");
+        }
+    }
+
+    /** Checks the exported archive by reading it back: length, CRC32, then the index. */
+    private ParsedIndex verifyDestination(Uri dest, long expectedLen, long expectedCrc) throws IOException {
+        long[] got = lengthAndCrcOfUri(dest);
+        if (got[0] != expectedLen) throw new IOException("Записано " + got[0] + " байт из " + expectedLen);
+        if (got[1] != expectedCrc) throw new IOException("Контрольная сумма записанного файла не совпадает");
+        return readIndexFromUri(dest);
+    }
+
+    /**
+     * Builds a new archive into {@code tmp}, streaming unchanged entries from the source.
+     * Returns the CRC32 of everything written.
+     */
+    private long buildBigTemp(File tmp, org.json.JSONArray arr, Source src) throws Exception {
         int count = arr.length();
-        saveLog("BUILD START | entries=" + count + " | source=" + String.valueOf(sourceUri));
+        saveLog("BUILD START | entries=" + count + " | source=" + src.uri);
+        byte[][] names = new byte[count][];
+        long[] sizes = new long[count];
         long idx = 16;
         for (int i = 0; i < count; i++) {
-            byte[] name = arr.getJSONObject(i).getString("name")
-                    .replace('/', '\\').getBytes("UTF-8");
-            idx += 8 + name.length + 1;
+            org.json.JSONObject o = arr.getJSONObject(i);
+            names[i] = o.getString("name").replace('/', '\\').getBytes("UTF-8");
+            sizes[i] = o.getLong("size");
+            if (sizes[i] < 0 || sizes[i] > 0xffffffffL) throw new IOException("Недопустимый размер: " + o.getString("name"));
+            idx += 8 + names[i].length + 1;
         }
-        if (idx > 0xffffffffL) throw new Exception("Индекс BIG больше 4 ГБ");
+        if (idx > 0xffffffffL) throw new IOException("Индекс BIG больше 4 ГБ");
 
         long total = idx;
         long[] offsets = new long[count];
         for (int i = 0; i < count; i++) {
-            org.json.JSONObject o = arr.getJSONObject(i);
-            long size = o.getLong("size");
-            if (size < 0 || size > 0xffffffffL) throw new Exception("Недопустимый размер: " + o.getString("name"));
             offsets[i] = total;
-            total += size;
-            if (total > 0xffffffffL) throw new Exception("BIG больше 4 ГБ не поддерживается форматом BIG");
+            total += sizes[i];
+            if (total > 0xffffffffL) throw new IOException("BIG больше 4 ГБ не поддерживается форматом BIG");
         }
 
-        OutputStream out = new FileOutputStream(tmp);
+        CheckedOutputStream out = newCrcOut(tmp);
         try {
             byte[] h = new byte[16];
-            String magic = (currentBigMagic == null || currentBigMagic.length() != 4) ? "BIGF" : currentBigMagic;
+            String magic = (src.magic == null || src.magic.length() != 4) ? "BIGF" : src.magic;
             System.arraycopy(magic.getBytes("US-ASCII"), 0, h, 0, 4);
             putU32LE(h, 4, total);
             putU32BE(h, 8, count);
             putU32BE(h, 12, idx);
             out.write(h);
 
-            // Write the complete index first.
             for (int i = 0; i < count; i++) {
-                org.json.JSONObject o = arr.getJSONObject(i);
-                if (i % 250 == 0) saveLog("PAYLOAD PROGRESS | " + i + "/" + count + " | name=" + o.optString("name") + " | outputBytes=" + tmp.length());
-                byte[] name = o.getString("name").replace('/', '\\').getBytes("UTF-8");
                 putU32BE(h, 0, offsets[i]);
-                putU32BE(h, 4, o.getLong("size"));
+                putU32BE(h, 4, sizes[i]);
                 out.write(h, 0, 8);
-                out.write(name);
+                out.write(names[i]);
                 out.write(0);
             }
 
-            // Then write payloads sequentially. Unmodified entries are copied
-            // directly from their original offsets; modified/new entries come
-            // from the manifest base64 data.
-            long lastProgressAt = 0;
+            long lastAt = 0;
             for (int i = 0; i < count; i++) {
                 org.json.JSONObject o = arr.getJSONObject(i);
-                long size = o.getLong("size");
                 boolean modified = o.optBoolean("modified", false);
                 int oldIndex = o.optInt("index", -1);
-                long nowP = System.currentTimeMillis();
-                if (nowP - lastProgressAt > 150 || i == count - 1) {
-                    lastProgressAt = nowP;
-                    final int curP = i + 1, totP = count;
-                    run("window.onSaveProgress&&window.onSaveProgress(" + curP + "," + totP + ")");
+                long now = System.currentTimeMillis();
+                if (now - lastAt > 150 || i == count - 1) {
+                    lastAt = now;
+                    run("window.onSaveProgress&&window.onSaveProgress(" + (i + 1) + "," + count + ")");
                 }
-                if (modified || oldIndex < 0 || sourceUri == null) {
+                if (modified || oldIndex < 0 || src.uri == null) {
                     byte[] d = b64(o.optString("b64", ""));
-                    if (d.length != size) {
-                        throw new Exception("Размер изменённого файла не совпадает: " + o.getString("name") +
-                                " (ожидалось " + size + ", получено " + d.length + ")");
+                    if (d.length != sizes[i]) {
+                        throw new IOException("Размер изменённого файла не совпадает: " + o.getString("name")
+                                + " (ожидалось " + sizes[i] + ", получено " + d.length + ")");
                     }
                     out.write(d);
                 } else {
-                    copyBigEntry(out, oldIndex, sourceUri);
+                    if (oldIndex >= src.index.size() || src.index.get(oldIndex).size != sizes[i]) {
+                        throw new IOException("Запись исходного архива изменилась: " + o.getString("name"));
+                    }
+                    copyBigEntry(out, src, oldIndex);
                 }
             }
             out.flush();
-        } finally { out.close(); }
+        } finally {
+            out.close();
+        }
+        return out.getChecksum().getValue();
     }
 
-    private static void putU32BE(byte[] b,int p,long v){ b[p]=(byte)(v>>>24);b[p+1]=(byte)(v>>>16);b[p+2]=(byte)(v>>>8);b[p+3]=(byte)v; }
-    private static void putU32LE(byte[] b,int p,long v){ b[p]=(byte)v;b[p+1]=(byte)(v>>>8);b[p+2]=(byte)(v>>>16);b[p+3]=(byte)(v>>>24); }
+    private static long estimateSize(org.json.JSONArray arr) throws org.json.JSONException {
+        long n = 16;
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject o = arr.getJSONObject(i);
+            n += 9 + o.getString("name").length() * 2L + o.getLong("size");
+        }
+        return n;
+    }
+
+    /** Removes interrupted partial files and old verified copies from staging. */
+    private void pruneStaging(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        long now = System.currentTimeMillis();
+        for (File f : files) {
+            if (f.getName().endsWith(".big.tmp") || now - f.lastModified() > STAGE_KEEP_MS) f.delete();
+        }
+    }
+
+    /** Full save pipeline: build in staging -> verify -> publish -> export -> verify export -> finish. */
+    private void startSave(final Source src, final org.json.JSONArray arr, final Uri outUri, final String okMessage) {
+        ioPool.execute(() -> {
+            File tmp = null;
+            File ready = null;
+            try {
+                saveLog("SAVE START | destination=" + outUri + " | source=" + src.uri + " | entries=" + arr.length());
+                File stageDir = new File(getFilesDir(), STAGE_DIR);
+                if (!stageDir.isDirectory() && !stageDir.mkdirs()) throw new IOException("Не удалось создать временную папку");
+                pruneStaging(stageDir);
+                long need = estimateSize(arr) + SPACE_RESERVE;
+                if (stageDir.getUsableSpace() < need) {
+                    throw new IOException("Недостаточно места во внутренней памяти: нужно около " + (need / 1048576) + " МБ");
+                }
+                String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
+                        .format(new java.util.Date());
+                tmp = new File(stageDir, "save-" + stamp + ".big.tmp");
+                ready = new File(stageDir, "save-" + stamp + ".big");
+
+                boolean copyMode = manifestMatchesOriginal(arr, src);
+                long crc;
+                if (copyMode) {
+                    saveLog("SAVE MODE | unchanged archive -> byte-for-byte copy");
+                    crc = copyUriToFile(src.uri, tmp);
+                } else {
+                    saveLog("SAVE MODE | rebuild BIG");
+                    crc = buildBigTemp(tmp, arr, src);
+                }
+                verifyStagedFile(tmp, arr, !copyMode, crc);
+                saveLog("STAGE VERIFIED | bytes=" + tmp.length());
+                if (!tmp.renameTo(ready)) throw new IOException("Не удалось подготовить файл для записи");
+                tmp = null;
+
+                long len = ready.length();
+                run("window.toast&&window.toast('Запись в выбранное место...')");
+                copyFileToUri(ready, outUri);
+                ParsedIndex p = verifyDestination(outUri, len, crc);
+                saveLog("DESTINATION VERIFIED | bytes=" + len);
+                ready.delete();
+
+                // The saved file is now the open archive. Its index must match its new layout.
+                currentBigUri = outUri;
+                currentBigIndex = p.entries;
+                currentBigMagic = p.magic;
+                currentBigTotal = p.total;
+                currentBigDataStart = p.dataStart;
+                run("window.onSaveResult&&window.onSaveResult(true," + jsString(okMessage) + ")");
+                run("window.onBigSaved&&window.onBigSaved(" + bigIndexJson(p.entries) + "," + jsString(nameFromUri(outUri)) + ")");
+                saveLog("SAVE COMPLETE");
+            } catch (Exception e) {
+                saveLogException("SAVE FAILED", e);
+                StringBuilder msg = new StringBuilder("Ошибка сохранения: ").append(e.getMessage());
+                if (ready != null && ready.exists()) {
+                    msg.append("\nПроверенная копия сохранена здесь: ").append(ready.getAbsolutePath());
+                    msg.append("\nЕсли исходный файл повреждён, эту копию можно вручную вернуть на место.");
+                }
+                String tail = readSaveLogTail(600);
+                if (tail.length() > 0) msg.append("\n\n").append(tail);
+                run("window.onSaveResult&&window.onSaveResult(false," + jsString(msg.toString()) + ")");
+            } finally {
+                if (tmp != null && tmp.exists()) tmp.delete();
+            }
+        });
+    }
+
+    /** Stages one entry in the app cache, checks it, then exports it via SAF. */
+    private void copyEntryViaCache(Uri fileUri, Source src, int bigIndex) throws Exception {
+        BigEntry e = src.index.get(bigIndex);
+        File cacheDir = new File(getCacheDir(), "extract");
+        if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) throw new IOException("Не удалось создать временную папку");
+        if (cacheDir.getUsableSpace() < e.size + SPACE_RESERVE) {
+            throw new IOException("Недостаточно места для файла " + e.name + " (нужно около " + (e.size / 1048576) + " МБ)");
+        }
+        File stage = new File(cacheDir, "entry-" + bigIndex + ".part");
+        try {
+            OutputStream fos = new BufferedOutputStream(new FileOutputStream(stage), COPY_BUF);
+            try {
+                copyBigEntry(fos, src, bigIndex);
+            } finally {
+                fos.close();
+            }
+            if (stage.length() != e.size) throw new IOException("Неполная запись в кэше: " + e.name);
+            long crc = crcOfFile(stage);
+            copyFileToUri(stage, fileUri);
+            long[] back = lengthAndCrcOfUri(fileUri);
+            if (back[0] != e.size || back[1] != crc) throw new IOException("Файл записан с ошибкой: " + e.name);
+        } finally {
+            stage.delete();
+        }
+    }
+
+    /** Single entry: stage in cache, verify, export. Never holds the entry in RAM as a whole. */
+    private void startEntryExport(final Uri outUri, final Source src, final int index) {
+        ioPool.execute(() -> {
+            try {
+                if (src == null || src.uri == null) throw new IOException("Архив не открыт");
+                copyEntryViaCache(outUri, src, index);
+                run("window.onExtractResult&&window.onExtractResult(true,"
+                        + jsString("Извлечено: " + nameFromUri(outUri)) + ")");
+            } catch (Exception e) {
+                saveLogException("EXTRACT ENTRY FAILED", e);
+                run("window.onExtractResult&&window.onExtractResult(false,"
+                        + jsString("Ошибка извлечения: " + e.getMessage()) + ")");
+            }
+        });
+    }
+
+    private void startExtractAll(final Uri treeUri, final List<PendingItem> items, final Source src) {
+        ioPool.execute(() -> {
+            int written = 0;
+            int total = items.size();
+            long lastAt = 0;
+            try {
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                for (int i = 0; i < total; i++) {
+                    PendingItem it = items.get(i);
+                    String[] parts = it.relPath.replace('\\', '/').split("/");
+                    String parentDocId = rootDocId;
+                    for (int p = 0; p < parts.length - 1; p++) {
+                        parentDocId = findOrCreateDir(treeUri, parentDocId, parts[p]);
+                    }
+                    if (parts[parts.length - 1].equals(".folder")) {
+                        // Empty folder marker: the directories above are created; no file is written.
+                        continue;
+                    }
+                    Uri fileUri = DocumentsContract.createDocument(getContentResolver(),
+                            DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId),
+                            "application/octet-stream", parts[parts.length - 1]);
+                    if (fileUri == null) throw new IOException("Не удалось создать файл: " + it.relPath);
+                    if (it.data != null) {
+                        writeAll(fileUri, it.data);
+                    } else {
+                        if (src.uri == null || it.bigIndex < 0 || it.bigIndex >= src.index.size()) {
+                            throw new IOException("Неверный индекс BIG: " + it.relPath);
+                        }
+                        copyEntryViaCache(fileUri, src, it.bigIndex);
+                    }
+                    written++;
+                    long now = System.currentTimeMillis();
+                    if (now - lastAt > 150 || i == total - 1) {
+                        lastAt = now;
+                        run("window.onExtractProgress&&window.onExtractProgress(" + (i + 1) + "," + total + ")");
+                    }
+                }
+                run("window.onExtractAllResult&&window.onExtractAllResult(true,"
+                        + jsString("Извлечено файлов: " + written) + ")");
+            } catch (Exception e) {
+                saveLogException("EXTRACT ALL FAILED", e);
+                String tail = readSaveLogTail(600);
+                String msg = "Ошибка извлечения (готово " + written + " из " + total + "): " + e.getMessage()
+                        + (tail.isEmpty() ? "" : "\n\n" + tail);
+                run("window.onExtractAllResult&&window.onExtractAllResult(false," + jsString(msg) + ")");
+            }
+        });
+    }
+
+    /** Runs a short I/O task on the background thread. Errors are reported as a toast. */
+    private void background(final String what, final IoTask task) {
+        ioPool.execute(() -> {
+            try {
+                task.go();
+            } catch (Exception e) {
+                saveLogException(what + " FAILED", e);
+                run("window.toast&&window.toast(" + jsString("Ошибка: " + e.getMessage()) + ")");
+            }
+        });
+    }
 
     /** Handles the app being opened via "Open with..." on a .big/.csf/.str/.ini file. */
     private void handleViewIntent(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
         final Uri uri = intent.getData();
         if (uri == null) return;
-        try {
+        background("OPEN", () -> {
             String name = nameFromUri(uri);
             String lower = name.toLowerCase();
             if (lower.endsWith(".big")) {
+                takePermission(uri, true);
+                List<BigEntry> ix = readBigIndex(uri);
                 currentBigUri = uri;
-                try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION); } catch(Exception ignored) {}
-                List<BigEntry> ix=readBigIndex(uri);
-                run("window.onBigIndexOpened&&window.onBigIndexOpened("+bigIndexJson(ix)+","+jsString(name)+")");
+                run("window.onBigIndexOpened&&window.onBigIndexOpened(" + bigIndexJson(ix) + "," + jsString(name) + ")");
             } else if (lower.endsWith(".csf") || lower.endsWith(".str")) {
-                byte[] bytes = readAll(uri);
-                String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                takePermission(uri, true);
+                String b64 = Base64.encodeToString(readAll(uri), Base64.NO_WRAP);
                 currentTextUri = uri;
-                try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION); } catch (Exception ignored) {}
                 run("window.onTextOpened&&window.onTextOpened('" + b64 + "'," + jsString(name) + ",'csfstr')");
             } else if (lower.endsWith(".ini")) {
-                byte[] bytes = readAll(uri);
-                String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                takePermission(uri, true);
+                String b64 = Base64.encodeToString(readAll(uri), Base64.NO_WRAP);
                 currentTextUri = uri;
-                try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION); } catch (Exception ignored) {}
                 run("window.onTextOpened&&window.onTextOpened('" + b64 + "'," + jsString(name) + ",'ini')");
             }
-        } catch (Exception e) {
-            run("window.toast&&window.toast(" + jsString("Не удалось открыть файл: " + e.getMessage()) + ")");
-        }
+        });
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null) {
-            if (requestCode == REQ_CREATE_BIG) pendingBigSourceUri=null;
+            if (requestCode == REQ_CREATE_BIG) {
+                pendingBigManifest = null;
+                pendingBigSource = null;
+                pendingSaveBytes = null;
+            }
+            if (requestCode == REQ_EXTRACT_ONE) {
+                pendingExtractIndex = -1;
+                pendingExtractSource = null;
+                pendingSaveBytes = null;
+            }
             if (requestCode == REQ_CREATE_BIG || requestCode == REQ_CREATE_TEXT || requestCode == REQ_EXTRACT_ONE) {
                 run("window.onSaveResult&&window.onSaveResult(false,'Отменено')");
             }
@@ -727,152 +1067,129 @@ public class MainActivity extends Activity {
         try {
             switch (requestCode) {
                 case REQ_OPEN_BIG: {
-                    Uri uri = data.getData();
-                    getContentResolver().takePersistableUriPermission(uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                    currentBigUri = uri;
-                    List<BigEntry> ix=readBigIndex(uri);
-                    run("window.onBigIndexOpened&&window.onBigIndexOpened("+bigIndexJson(ix)+","+jsString(nameFromUri(uri))+")");
+                    final Uri uri = data.getData();
+                    takePermission(uri, true);
+                    background("OPEN BIG", () -> {
+                        List<BigEntry> ix = readBigIndex(uri);
+                        currentBigUri = uri;
+                        run("window.onBigIndexOpened&&window.onBigIndexOpened(" + bigIndexJson(ix) + ","
+                                + jsString(nameFromUri(uri)) + ")");
+                    });
                     break;
                 }
                 case REQ_CREATE_BIG: {
-                    Uri uri = data.getData();
-                    getContentResolver().takePersistableUriPermission(uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                    if(pendingBigManifest!=null){
-                        Uri sourceUri=pendingBigSourceUri;
-                        String manifest=pendingBigManifest;
-                        pendingBigManifest=null; pendingBigSaveAsName=null; pendingBigSourceUri=null;
-                        final Uri destUri=uri;
-                        final Uri srcUri=sourceUri;
-                        final org.json.JSONArray saveArr=new org.json.JSONArray(manifest);
-                        new Thread(new Runnable(){ @Override public void run(){
-                            try {
-                                saveBigStreamingSync(destUri, saveArr, srcUri);
-                                currentBigUri=destUri;
-                                runOnUiThread(new Runnable(){ @Override public void run(){
-                                    MainActivity.this.run("window.onSaveResult&&window.onSaveResult(true,"+jsString("BIG сохранён: "+nameFromUri(destUri))+")");
-                                }});
-                            } catch(final Exception e){
-                                saveLogException("SAVE AS FAILED", e);
-                                final String logTail2 = readSaveLogTail(600);
-                                final String msg2 = "Ошибка сохранения: "+e.getMessage()+(logTail2.length()>0?"\n\n"+logTail2:"");
-                                runOnUiThread(new Runnable(){ @Override public void run(){
-                                    MainActivity.this.run("window.onSaveResult&&window.onSaveResult(false,"+jsString(msg2)+")");
-                                }});
-                            }
-                        }} , "BIG-SaveAs").start();
-                    } else { writeAll(uri, pendingSaveBytes); pendingSaveBytes=null; }
+                    final Uri uri = data.getData();
+                    takePermission(uri, true);
+                    if (pendingBigManifest != null) {
+                        final Source src = pendingBigSource;
+                        final org.json.JSONArray arr = new org.json.JSONArray(pendingBigManifest);
+                        pendingBigManifest = null;
+                        pendingBigSource = null;
+                        startSave(src, arr, uri, "BIG сохранён: " + nameFromUri(uri));
+                    } else {
+                        final byte[] bytes = pendingSaveBytes;
+                        pendingSaveBytes = null;
+                        background("SAVE AS", () -> {
+                            if (bytes == null) throw new IOException("Нет данных для сохранения");
+                            writeAll(uri, bytes);
+                            run("window.onSaveResult&&window.onSaveResult(true,'Сохранено')");
+                        });
+                    }
                     break;
                 }
                 case REQ_OPEN_TEXT: {
-                    Uri uri = data.getData();
-                    getContentResolver().takePersistableUriPermission(uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                    currentTextUri = uri;
-                    byte[] bytes = readAll(uri);
-                    String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
-                    run("window.onTextOpened&&window.onTextOpened('" + b64 + "'," + jsString(nameFromUri(uri)) + "," + jsString(pendingTextKind) + ")");
+                    final Uri uri = data.getData();
+                    takePermission(uri, true);
+                    final String kind = pendingTextKind;
+                    background("OPEN TEXT", () -> {
+                        String b64 = Base64.encodeToString(readAll(uri), Base64.NO_WRAP);
+                        currentTextUri = uri;
+                        run("window.onTextOpened&&window.onTextOpened('" + b64 + "',"
+                                + jsString(nameFromUri(uri)) + "," + jsString(kind) + ")");
+                    });
                     break;
                 }
                 case REQ_CREATE_TEXT: {
-                    Uri uri = data.getData();
-                    getContentResolver().takePersistableUriPermission(uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                    currentTextUri = uri;
-                    writeAll(uri, pendingSaveBytes);
+                    final Uri uri = data.getData();
+                    takePermission(uri, true);
+                    final byte[] bytes = pendingSaveBytes;
                     pendingSaveBytes = null;
-                    run("window.onTextSaveResult&&window.onTextSaveResult(true," + jsString("Сохранено: " + nameFromUri(uri)) + ")");
+                    background("SAVE TEXT", () -> {
+                        if (bytes == null) throw new IOException("Нет данных для сохранения");
+                        writeAll(uri, bytes);
+                        currentTextUri = uri;
+                        run("window.onTextSaveResult&&window.onTextSaveResult(true,"
+                                + jsString("Сохранено: " + nameFromUri(uri)) + ")");
+                    });
                     break;
                 }
                 case REQ_ADD_FILES: {
-                    List<PendingItem> items = new ArrayList<>();
-                    if (data.getClipData() != null) {
-                        int n = data.getClipData().getItemCount();
-                        for (int i = 0; i < n; i++) {
-                            Uri u = data.getClipData().getItemAt(i).getUri();
+                    background("ADD FILES", () -> {
+                        List<PendingItem> items = new ArrayList<>();
+                        if (data.getClipData() != null) {
+                            int n = data.getClipData().getItemCount();
+                            for (int i = 0; i < n; i++) {
+                                Uri u = data.getClipData().getItemAt(i).getUri();
+                                items.add(new PendingItem(nameFromUri(u), readAll(u)));
+                            }
+                        } else if (data.getData() != null) {
+                            Uri u = data.getData();
                             items.add(new PendingItem(nameFromUri(u), readAll(u)));
                         }
-                    } else if (data.getData() != null) {
-                        Uri u = data.getData();
-                        items.add(new PendingItem(nameFromUri(u), readAll(u)));
-                    }
-                    run("window.onFilesAdded&&window.onFilesAdded(" + toJsonArray(items) + ")");
+                        run("window.onFilesAdded&&window.onFilesAdded(" + toJsonArray(items) + ")");
+                    });
                     break;
                 }
                 case REQ_ADD_FOLDER: {
-                    Uri treeUri = data.getData();
-                    getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                    List<PendingItem> items = new ArrayList<>();
-                    recurseAdd(treeUri, rootDocId, "", items, new int[]{0});
-                    run("window.onFolderAdded&&window.onFolderAdded(" + toJsonArray(items) + ")");
+                    final Uri treeUri = data.getData();
+                    takePermission(treeUri, false);
+                    background("ADD FOLDER", () -> {
+                        String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                        List<PendingItem> items = new ArrayList<>();
+                        recurseAdd(treeUri, rootDocId, "", items, new int[]{0});
+                        run("window.onFolderAdded&&window.onFolderAdded(" + toJsonArray(items) + ")");
+                    });
                     break;
                 }
                 case REQ_EXTRACT_ONE: {
-                    Uri uri = data.getData();
-                    writeAll(uri, pendingSaveBytes);
+                    final Uri uri = data.getData();
+                    takePermission(uri, true);
+                    if (pendingExtractIndex >= 0) {
+                        final int entryIndex = pendingExtractIndex;
+                        final Source entrySrc = pendingExtractSource;
+                        pendingExtractIndex = -1;
+                        pendingExtractSource = null;
+                        startEntryExport(uri, entrySrc, entryIndex);
+                        break;
+                    }
+                    final byte[] bytes = pendingSaveBytes;
                     pendingSaveBytes = null;
-                    run("window.onExtractResult&&window.onExtractResult(true," + jsString("Извлечено: " + nameFromUri(uri)) + ")");
+                    background("EXTRACT", () -> {
+                        if (bytes == null) throw new IOException("Нет данных для извлечения");
+                        writeAll(uri, bytes);
+                        run("window.onExtractResult&&window.onExtractResult(true,"
+                                + jsString("Извлечено: " + nameFromUri(uri)) + ")");
+                    });
                     break;
                 }
                 case REQ_EXTRACT_ALL_DEST: {
                     final Uri treeUri = data.getData();
-                    getContentResolver().takePersistableUriPermission(treeUri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    takePermission(treeUri, true);
                     final List<PendingItem> items = pendingExtractAll;
-                    final Uri srcUri = currentBigUri;
                     pendingExtractAll = null;
-                    if (items == null) { run("window.onExtractAllResult&&window.onExtractAllResult(false,'Нет файлов')"); break; }
-                    new Thread(new Runnable() {
-                        @Override public void run() {
-                            int written = 0;
-                            final int total = items.size();
-                            long lastProgressAt = 0;
-                            try {
-                                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                                for (int i = 0; i < items.size(); i++) {
-                                    PendingItem it = items.get(i);
-                                    String[] parts = it.relPath.replace('\\', '/').split("/");
-                                    String parentDocId = rootDocId;
-                                    for (int p = 0; p < parts.length - 1; p++) parentDocId = findOrCreateDir(treeUri, parentDocId, parts[p]);
-                                    Uri fileUri = DocumentsContract.createDocument(getContentResolver(),
-                                            DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId),
-                                            "application/octet-stream", parts[parts.length - 1]);
-                                    if (fileUri != null) {
-                                        OutputStream out = getContentResolver().openOutputStream(fileUri, "wt");
-                                        try {
-                                            if (it.data != null) out.write(it.data);
-                                            else if (it.bigIndex >= 0 && srcUri != null) copyBigEntry(out, it.bigIndex, srcUri);
-                                            out.flush();
-                                        } finally { out.close(); }
-                                        written++;
-                                    }
-                                    long now = System.currentTimeMillis();
-                                    if (now - lastProgressAt > 150 || i == items.size() - 1) {
-                                        lastProgressAt = now;
-                                        final int cur = i + 1;
-                                        MainActivity.this.run("window.onExtractProgress&&window.onExtractProgress(" + cur + "," + total + ")");
-                                    }
-                                }
-                                final int wrote = written;
-                                MainActivity.this.run("window.onExtractAllResult&&window.onExtractAllResult(true," + jsString("Извлечено файлов: " + wrote) + ")");
-                            } catch (final Exception e) {
-                                saveLogException("EXTRACT ALL FAILED", e);
-                                final String logTail3 = readSaveLogTail(600);
-                                final String msg3 = "Ошибка извлечения: " + e.getMessage() + (logTail3.length() > 0 ? "\n\n" + logTail3 : "");
-                                MainActivity.this.run("window.onExtractAllResult&&window.onExtractAllResult(false," + jsString(msg3) + ")");
-                            }
-                        }
-                    }, "BIG-ExtractAll").start();
+                    if (items == null) {
+                        run("window.onExtractAllResult&&window.onExtractAllResult(false,'Нет файлов')");
+                        break;
+                    }
+                    startExtractAll(treeUri, items, currentSource());
                     break;
                 }
             }
         } catch (Exception e) {
             String msg = "Ошибка: " + e.getMessage();
-            run("window.onSaveResult&&window.onSaveResult(false," + jsString(msg) + ");" +
-                "window.onTextSaveResult&&window.onTextSaveResult(false," + jsString(msg) + ");" +
-                "window.toast&&window.toast(" + jsString(msg) + ")");
+            run("window.onSaveResult&&window.onSaveResult(false," + jsString(msg) + ");"
+                    + "window.onTextSaveResult&&window.onTextSaveResult(false," + jsString(msg) + ");"
+                    + "window.toast&&window.toast(" + jsString(msg) + ")");
         }
     }
 
@@ -897,24 +1214,36 @@ public class MainActivity extends Activity {
             return new File(dir, "GeneralsModEditor_save.log").getAbsolutePath();
         }
 
+        /** One bounded chunk of an archive entry, base64. "__ERROR__" + base64(message) on failure. */
         @JavascriptInterface
-        public String readBigEntry(int index) {
-            try { return Base64.encodeToString(readBigEntryBytes(index), Base64.NO_WRAP); }
-            catch(Exception e){ return "__ERROR__"+Base64.encodeToString(String.valueOf(e.getMessage()).getBytes(),Base64.NO_WRAP); }
+        public String readBigEntryChunk(int index, int offset, int length) {
+            try {
+                return Base64.encodeToString(readEntryRange(currentSource(), index, offset, length), Base64.NO_WRAP);
+            } catch (Exception e) {
+                return "__ERROR__" + Base64.encodeToString(
+                        String.valueOf(e.getMessage()).getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP);
+            }
         }
 
         @JavascriptInterface
         public void saveBigStreaming(String manifestJson, boolean saveAs, String suggestedName) {
             try {
-                org.json.JSONArray arr=new org.json.JSONArray(manifestJson);
-                if(saveAs || currentBigUri==null){
-                    pendingBigManifest=manifestJson; pendingBigSaveAsName=suggestedName; pendingBigSourceUri=currentBigUri;
-                    Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT); i.addCategory(Intent.CATEGORY_OPENABLE); i.setType("application/octet-stream"); i.putExtra(Intent.EXTRA_TITLE,suggestedName);
-                    startActivityForResult(i,REQ_CREATE_BIG);
+                org.json.JSONArray arr = new org.json.JSONArray(manifestJson);
+                Source src = currentSource();
+                if (saveAs || src.uri == null) {
+                    pendingBigManifest = manifestJson;
+                    pendingBigSource = src;
+                    Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("application/octet-stream");
+                    i.putExtra(Intent.EXTRA_TITLE, suggestedName);
+                    startActivityForResult(i, REQ_CREATE_BIG);
                 } else {
-                    MainActivity.this.saveBigStreaming(currentBigUri,arr);
+                    startSave(src, arr, src.uri, "BIG сохранён");
                 }
-            } catch(Exception e){ run("window.onSaveResult&&window.onSaveResult(false,"+jsString("Ошибка сохранения: "+e.getMessage())+")"); }
+            } catch (Exception e) {
+                run("window.onSaveResult&&window.onSaveResult(false," + jsString("Ошибка сохранения: " + e.getMessage()) + ")");
+            }
         }
 
         @JavascriptInterface
@@ -923,18 +1252,6 @@ public class MainActivity extends Activity {
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
             startActivityForResult(Intent.createChooser(i, "Открыть BIG"), REQ_OPEN_BIG);
-        }
-
-        @JavascriptInterface
-        public void save(String base64) {
-            byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
-            if (currentBigUri == null) { saveAs(base64, "archive.big"); return; }
-            try {
-                writeAll(currentBigUri, bytes);
-                run("window.onSaveResult&&window.onSaveResult(true,'BIG сохранён')");
-            } catch (Exception e) {
-                run("window.onSaveResult&&window.onSaveResult(false," + jsString("Ошибка сохранения: " + e.getMessage()) + ")");
-            }
         }
 
         @JavascriptInterface
@@ -958,7 +1275,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void saveText(String base64) {
-            byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+            final byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
             if (currentTextUri == null) {
                 pendingSaveBytes = bytes;
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -968,12 +1285,11 @@ public class MainActivity extends Activity {
                 startActivityForResult(i, REQ_CREATE_TEXT);
                 return;
             }
-            try {
-                writeAll(currentTextUri, bytes);
+            final Uri uri = currentTextUri;
+            background("SAVE TEXT", () -> {
+                writeAll(uri, bytes);
                 run("window.onTextSaveResult&&window.onTextSaveResult(true,'Сохранено в исходный файл')");
-            } catch (Exception e) {
-                run("window.onTextSaveResult&&window.onTextSaveResult(false," + jsString("Ошибка: " + e.getMessage()) + ")");
-            }
+            });
         }
 
         @JavascriptInterface
@@ -990,6 +1306,26 @@ public class MainActivity extends Activity {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_ADD_FOLDER);
         }
 
+        /** Single entry from the archive, streamed to a file the user picks. */
+        @JavascriptInterface
+        public void extractEntryByIndex(int index, String suggestedName) {
+            try {
+                Source src = currentSource();
+                if (src.uri == null || index < 0 || index >= src.index.size()) {
+                    throw new IOException("Неверный индекс BIG");
+                }
+                pendingExtractSource = src;
+                pendingExtractIndex = index;
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/octet-stream");
+                i.putExtra(Intent.EXTRA_TITLE, suggestedName);
+                startActivityForResult(i, REQ_EXTRACT_ONE);
+            } catch (Exception e) {
+                run("window.onExtractResult&&window.onExtractResult(false," + jsString("Ошибка: " + e.getMessage()) + ")");
+            }
+        }
+
         @JavascriptInterface
         public void extract(String base64, String suggestedName) {
             pendingSaveBytes = Base64.decode(base64, Base64.DEFAULT);
@@ -1000,7 +1336,10 @@ public class MainActivity extends Activity {
             startActivityForResult(i, REQ_EXTRACT_ONE);
         }
 
-        /** payloadJson: [{"name":"Data/Foo.ini","b64":"..."}, ...] */
+        /**
+         * payloadJson: [{"name":"Data/Foo.ini","b64":"..."}, {"name":"Data/Big.w3d","index":12}, ...]
+         * An entry with "b64" is written from memory. An entry with "index" is streamed from the archive.
+         */
         @JavascriptInterface
         public void extractAll(String payloadJson) {
             try {
@@ -1009,7 +1348,7 @@ public class MainActivity extends Activity {
                 for (int i = 0; i < arr.length(); i++) {
                     org.json.JSONObject o = arr.getJSONObject(i);
                     String name = o.getString("name");
-                    if (o.has("b64") && o.getString("b64").length() > 0) {
+                    if (o.has("b64")) {
                         pendingExtractAll.add(new PendingItem(name, Base64.decode(o.getString("b64"), Base64.DEFAULT)));
                     } else {
                         pendingExtractAll.add(new PendingItem(name, o.optInt("index", -1)));
