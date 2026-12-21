@@ -39,6 +39,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Collections;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.FilterInputStream;
@@ -141,7 +142,7 @@ public class MainActivity extends Activity {
             }
             if (content == null || content.length() == 0) return "";
             return content.length() > maxChars ? content.substring(content.length() - maxChars) : content;
-        } catch (Exception e) { return ""; }
+        } catch (Throwable e) { return ""; }
     }
 
     private String readAllText(InputStream is) throws Exception {
@@ -198,6 +199,10 @@ public class MainActivity extends Activity {
     /** Single-entry extraction waiting for a destination file (index -1 = none). */
     private int pendingExtractIndex = -1;
     private Source pendingExtractSource;
+    /** Single-file extraction of an added file waiting for a destination (-1 = none). */
+    private int pendingExtractAddId = -1;
+    /** Files added from the picker: referenced by Uri, never read into memory when added. */
+    private final List<AddedFile> addedFiles = Collections.synchronizedList(new ArrayList<AddedFile>());
     private boolean pageReady = false;
 
     private interface IoTask { void go() throws Exception; }
@@ -218,10 +223,20 @@ public class MainActivity extends Activity {
     }
 
     private static class PendingItem {
-        String relPath; byte[] data; int bigIndex = -1;
+        String relPath; byte[] data; int bigIndex = -1; int addId = -1;
         PendingItem(String p, byte[] d) { relPath = p; data = d; }
         PendingItem(String p, int idx) { relPath = p; bigIndex = idx; }
+        static PendingItem added(String p, int id) { PendingItem it = new PendingItem(p, -1); it.addId = id; return it; }
     }
+
+    /** A picked file: id is its index in addedFiles, the bytes stay in the source document. */
+    private static final class AddedFile {
+        final int id; final Uri uri; final String name; final long size;
+        AddedFile(int id, Uri uri, String name, long size) { this.id = id; this.uri = uri; this.name = name; this.size = size; }
+    }
+
+    /** Writes a stream into a file. Lets the staging code work for archive entries and added files alike. */
+    private interface StreamWriter { void write(OutputStream out) throws Exception; }
 
     /** Closes the ParcelFileDescriptor that owns the stream's file descriptor. */
     private static final class PfdInputStream extends FilterInputStream {
@@ -383,7 +398,7 @@ public class MainActivity extends Activity {
         return name != null ? name : "file";
     }
 
-    private void recurseAdd(Uri treeUri, String docId, String relPath, List<PendingItem> out, int[] guard) throws Exception {
+    private void recurseAdd(Uri treeUri, String docId, String relPath, List<AddedFile> out, int[] guard) throws Exception {
         if (guard[0] > 4000) return;
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
         Cursor c = getContentResolver().query(childrenUri, new String[]{
@@ -402,7 +417,7 @@ public class MainActivity extends Activity {
                 recurseAdd(treeUri, childId, childRel, out, guard);
             } else {
                 Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId);
-                try { out.add(new PendingItem(childRel, readAll(fileUri))); guard[0]++; } catch (Exception ignored) { }
+                try { out.add(registerAdded(fileUri, childRel)); guard[0]++; } catch (Throwable e) { saveLogException("ADD SKIPPED " + childRel, e); }
             }
             if (guard[0] > 4000) break;
         }
@@ -520,7 +535,7 @@ public class MainActivity extends Activity {
     private long queryUriSize(Uri uri) {
         try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
             return pfd == null ? -1 : pfd.getStatSize();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return -1;
         }
     }
@@ -810,7 +825,11 @@ public class MainActivity extends Activity {
                     lastAt = now;
                     run("window.onSaveProgress&&window.onSaveProgress(" + (i + 1) + "," + count + ")");
                 }
-                if (modified || oldIndex < 0 || src.uri == null) {
+                if (o.has("addId")) {
+                    AddedFile af = addedById(o.getInt("addId"));
+                    if (af.size != sizes[i]) throw new IOException("Размер файла изменился: " + o.getString("name"));
+                    copyAddedFile(out, af);
+                } else if (modified || oldIndex < 0 || src.uri == null) {
                     byte[] d = b64(o.optString("b64", ""));
                     if (d.length != sizes[i]) {
                         throw new IOException("Размер изменённого файла не совпадает: " + o.getString("name")
@@ -899,9 +918,9 @@ public class MainActivity extends Activity {
                 run("window.onSaveResult&&window.onSaveResult(true," + jsString(okMessage) + ")");
                 run("window.onBigSaved&&window.onBigSaved(" + bigIndexJson(p.entries) + "," + jsString(nameFromUri(outUri)) + ")");
                 saveLog("SAVE COMPLETE");
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 saveLogException("SAVE FAILED", e);
-                StringBuilder msg = new StringBuilder("Ошибка сохранения: ").append(e.getMessage());
+                StringBuilder msg = new StringBuilder("Ошибка сохранения: ").append(errorText(e));
                 if (ready != null && ready.exists()) {
                     msg.append("\nПроверенная копия сохранена здесь: ").append(ready.getAbsolutePath());
                     msg.append("\nЕсли исходный файл повреждён, эту копию можно вручную вернуть на место.");
@@ -915,32 +934,6 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Stages one entry in the app cache, checks it, then exports it via SAF. */
-    private void copyEntryViaCache(Uri fileUri, Source src, int bigIndex) throws Exception {
-        BigEntry e = src.index.get(bigIndex);
-        File cacheDir = new File(getCacheDir(), "extract");
-        if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) throw new IOException("Не удалось создать временную папку");
-        if (cacheDir.getUsableSpace() < e.size + SPACE_RESERVE) {
-            throw new IOException("Недостаточно места для файла " + e.name + " (нужно около " + (e.size / 1048576) + " МБ)");
-        }
-        File stage = new File(cacheDir, "entry-" + bigIndex + ".part");
-        try {
-            OutputStream fos = new BufferedOutputStream(new FileOutputStream(stage), COPY_BUF);
-            try {
-                copyBigEntry(fos, src, bigIndex);
-            } finally {
-                fos.close();
-            }
-            if (stage.length() != e.size) throw new IOException("Неполная запись в кэше: " + e.name);
-            long crc = crcOfFile(stage);
-            copyFileToUri(stage, fileUri);
-            long[] back = lengthAndCrcOfUri(fileUri);
-            if (back[0] != e.size || back[1] != crc) throw new IOException("Файл записан с ошибкой: " + e.name);
-        } finally {
-            stage.delete();
-        }
-    }
-
     /** Single entry: stage in cache, verify, export. Never holds the entry in RAM as a whole. */
     private void startEntryExport(final Uri outUri, final Source src, final int index) {
         ioPool.execute(() -> {
@@ -949,10 +942,10 @@ public class MainActivity extends Activity {
                 copyEntryViaCache(outUri, src, index);
                 run("window.onExtractResult&&window.onExtractResult(true,"
                         + jsString("Извлечено: " + nameFromUri(outUri)) + ")");
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 saveLogException("EXTRACT ENTRY FAILED", e);
                 run("window.onExtractResult&&window.onExtractResult(false,"
-                        + jsString("Ошибка извлечения: " + e.getMessage()) + ")");
+                        + jsString("Ошибка извлечения: " + errorText(e)) + ")");
             }
         });
     }
@@ -979,7 +972,10 @@ public class MainActivity extends Activity {
                             DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId),
                             "application/octet-stream", parts[parts.length - 1]);
                     if (fileUri == null) throw new IOException("Не удалось создать файл: " + it.relPath);
-                    if (it.data != null) {
+                    if (it.addId >= 0) {
+                        final AddedFile af = addedById(it.addId);
+                        exportViaCache(fileUri, af.size, af.name, os -> copyAddedFile(os, af));
+                    } else if (it.data != null) {
                         writeAll(fileUri, it.data);
                     } else {
                         if (src.uri == null || it.bigIndex < 0 || it.bigIndex >= src.index.size()) {
@@ -996,10 +992,10 @@ public class MainActivity extends Activity {
                 }
                 run("window.onExtractAllResult&&window.onExtractAllResult(true,"
                         + jsString("Извлечено файлов: " + written) + ")");
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 saveLogException("EXTRACT ALL FAILED", e);
                 String tail = readSaveLogTail(600);
-                String msg = "Ошибка извлечения (готово " + written + " из " + total + "): " + e.getMessage()
+                String msg = "Ошибка извлечения (готово " + written + " из " + total + "): " + errorText(e)
                         + (tail.isEmpty() ? "" : "\n\n" + tail);
                 run("window.onExtractAllResult&&window.onExtractAllResult(false," + jsString(msg) + ")");
             }
@@ -1011,9 +1007,9 @@ public class MainActivity extends Activity {
         ioPool.execute(() -> {
             try {
                 task.go();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 saveLogException(what + " FAILED", e);
-                run("window.toast&&window.toast(" + jsString("Ошибка: " + e.getMessage()) + ")");
+                run("window.toast&&window.toast(" + jsString("Ошибка: " + errorText(e)) + ")");
             }
         });
     }
@@ -1055,6 +1051,7 @@ public class MainActivity extends Activity {
                 pendingSaveBytes = null;
             }
             if (requestCode == REQ_EXTRACT_ONE) {
+                pendingExtractAddId = -1;
                 pendingExtractIndex = -1;
                 pendingExtractSource = null;
                 pendingSaveBytes = null;
@@ -1125,18 +1122,20 @@ public class MainActivity extends Activity {
                 }
                 case REQ_ADD_FILES: {
                     background("ADD FILES", () -> {
-                        List<PendingItem> items = new ArrayList<>();
+                        List<AddedFile> out = new ArrayList<>();
                         if (data.getClipData() != null) {
                             int n = data.getClipData().getItemCount();
                             for (int i = 0; i < n; i++) {
                                 Uri u = data.getClipData().getItemAt(i).getUri();
-                                items.add(new PendingItem(nameFromUri(u), readAll(u)));
+                                takePermission(u, false);
+                                out.add(registerAdded(u, nameFromUri(u)));
                             }
                         } else if (data.getData() != null) {
                             Uri u = data.getData();
-                            items.add(new PendingItem(nameFromUri(u), readAll(u)));
+                            takePermission(u, false);
+                            out.add(registerAdded(u, nameFromUri(u)));
                         }
-                        run("window.onFilesAdded&&window.onFilesAdded(" + toJsonArray(items) + ")");
+                        run("window.onFilesAdded&&window.onFilesAdded(" + addedJson(out) + ")");
                     });
                     break;
                 }
@@ -1145,15 +1144,21 @@ public class MainActivity extends Activity {
                     takePermission(treeUri, false);
                     background("ADD FOLDER", () -> {
                         String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                        List<PendingItem> items = new ArrayList<>();
-                        recurseAdd(treeUri, rootDocId, "", items, new int[]{0});
-                        run("window.onFolderAdded&&window.onFolderAdded(" + toJsonArray(items) + ")");
+                        List<AddedFile> out = new ArrayList<>();
+                        recurseAdd(treeUri, rootDocId, "", out, new int[]{0});
+                        run("window.onFolderAdded&&window.onFolderAdded(" + addedJson(out) + ")");
                     });
                     break;
                 }
                 case REQ_EXTRACT_ONE: {
                     final Uri uri = data.getData();
                     takePermission(uri, true);
+                    if (pendingExtractAddId >= 0) {
+                        final int addId = pendingExtractAddId;
+                        pendingExtractAddId = -1;
+                        startAddedExport(uri, addId);
+                        break;
+                    }
                     if (pendingExtractIndex >= 0) {
                         final int entryIndex = pendingExtractIndex;
                         final Source entrySrc = pendingExtractSource;
@@ -1185,24 +1190,134 @@ public class MainActivity extends Activity {
                     break;
                 }
             }
-        } catch (Exception e) {
-            String msg = "Ошибка: " + e.getMessage();
+        } catch (Throwable e) {
+            String msg = "Ошибка: " + errorText(e);
             run("window.onSaveResult&&window.onSaveResult(false," + jsString(msg) + ");"
                     + "window.onTextSaveResult&&window.onTextSaveResult(false," + jsString(msg) + ");"
                     + "window.toast&&window.toast(" + jsString(msg) + ")");
         }
     }
 
-    private String toJsonArray(List<PendingItem> items) {
+    private String addedJson(List<AddedFile> list) {
         StringBuilder json = new StringBuilder("[");
-        for (int i = 0; i < items.size(); i++) {
-            if (i > 0) json.append(",");
-            PendingItem it = items.get(i);
-            json.append("{\"name\":").append(jsonStr(it.relPath)).append(",\"b64\":\"")
-                    .append(Base64.encodeToString(it.data, Base64.NO_WRAP)).append("\"}");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) json.append(',');
+            AddedFile f = list.get(i);
+            json.append("{\"name\":").append(jsonStr(f.name)).append(",\"size\":").append(f.size)
+                .append(",\"addId\":").append(f.id).append('}');
         }
-        json.append("]");
-        return json.toString();
+        return json.append(']').toString();
+    }
+
+    /** Short, user-facing text for an error. OutOfMemoryError gets an explanation instead of a blank failure. */
+    private static String errorText(Throwable e) {
+        if (e instanceof OutOfMemoryError) return "Недостаточно памяти. Добавляйте файлы меньшими порциями.";
+        return String.valueOf(e.getMessage());
+    }
+
+    private long sizeOfUri(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getLong(0);
+        } catch (Exception ignored) { }
+        return queryUriSize(uri);
+    }
+
+    /** Registers a picked file by reference. Nothing is read here: the bytes are read when the archive is built. */
+    private AddedFile registerAdded(Uri uri, String relPath) throws IOException {
+        long size = sizeOfUri(uri);
+        if (size < 0) throw new IOException("Не удалось определить размер файла: " + relPath);
+        synchronized (addedFiles) {
+            AddedFile f = new AddedFile(addedFiles.size(), uri, relPath, size);
+            addedFiles.add(f);
+            return f;
+        }
+    }
+
+    private AddedFile addedById(int id) throws IOException {
+        synchronized (addedFiles) {
+            if (id < 0 || id >= addedFiles.size()) throw new IOException("Неизвестный файл для архива");
+            return addedFiles.get(id);
+        }
+    }
+
+    /** Streams an added file in COPY_BUF blocks. Fails if the file no longer has the size it had when added. */
+    private void copyAddedFile(OutputStream out, AddedFile f) throws IOException {
+        InputStream in = getContentResolver().openInputStream(f.uri);
+        if (in == null) throw new IOException("Не удалось открыть файл: " + f.name);
+        try {
+            byte[] buf = new byte[COPY_BUF];
+            long left = f.size;
+            while (left > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n < 0) throw new IOException("Файл изменился или стал короче: " + f.name);
+                out.write(buf, 0, n);
+                left -= n;
+            }
+        } finally {
+            in.close();
+        }
+    }
+
+    private byte[] readAddedRange(int id, int offset, int length) throws IOException {
+        AddedFile f = addedById(id);
+        if (offset < 0 || length < 0 || length > CHUNK_MAX || (long) offset > f.size || (long) length > f.size - offset) {
+            throw new IOException("Неверный диапазон чтения");
+        }
+        InputStream in = openBigRange(f.uri, offset);
+        try {
+            return readExactly(in, length);
+        } finally {
+            in.close();
+        }
+    }
+
+    /**
+     * Writes a file to staging through the streamed writer, checks the size, then exports it
+     * via SAF and reads the result back to verify it. Used for archive entries and added files.
+     */
+    private void exportViaCache(Uri fileUri, long size, String name, StreamWriter writer) throws Exception {
+        File cacheDir = new File(getCacheDir(), "extract");
+        if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) throw new IOException("Не удалось создать временную папку");
+        if (cacheDir.getUsableSpace() < size + SPACE_RESERVE) {
+            throw new IOException("Недостаточно места для файла " + name + " (нужно около " + (size / 1048576) + " МБ)");
+        }
+        File stage = new File(cacheDir, "entry-" + System.nanoTime() + ".part");
+        try {
+            OutputStream fos = new BufferedOutputStream(new FileOutputStream(stage), COPY_BUF);
+            try {
+                writer.write(fos);
+            } finally {
+                fos.close();
+            }
+            if (stage.length() != size) throw new IOException("Неполная запись в кэше: " + name);
+            long crc = crcOfFile(stage);
+            copyFileToUri(stage, fileUri);
+            long[] back = lengthAndCrcOfUri(fileUri);
+            if (back[0] != size || back[1] != crc) throw new IOException("Файл записан с ошибкой: " + name);
+        } finally {
+            stage.delete();
+        }
+    }
+
+    /** Stages one archive entry in the app cache, checks it, then exports it via SAF. */
+    private void copyEntryViaCache(Uri fileUri, Source src, int bigIndex) throws Exception {
+        BigEntry e = src.index.get(bigIndex);
+        exportViaCache(fileUri, e.size, e.name, os -> copyBigEntry(os, src, bigIndex));
+    }
+
+    private void startAddedExport(final Uri outUri, final int addId) {
+        ioPool.execute(() -> {
+            try {
+                AddedFile f = addedById(addId);
+                exportViaCache(outUri, f.size, f.name, os -> copyAddedFile(os, f));
+                run("window.onExtractResult&&window.onExtractResult(true,"
+                        + jsString("Извлечено: " + nameFromUri(outUri)) + ")");
+            } catch (Throwable e) {
+                saveLogException("EXTRACT ADDED FAILED", e);
+                run("window.onExtractResult&&window.onExtractResult(false,"
+                        + jsString("Ошибка извлечения: " + errorText(e)) + ")");
+            }
+        });
     }
 
     public class Bridge {
@@ -1219,9 +1334,9 @@ public class MainActivity extends Activity {
         public String readBigEntryChunk(int index, int offset, int length) {
             try {
                 return Base64.encodeToString(readEntryRange(currentSource(), index, offset, length), Base64.NO_WRAP);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 return "__ERROR__" + Base64.encodeToString(
-                        String.valueOf(e.getMessage()).getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP);
+                        String.valueOf(errorText(e)).getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP);
             }
         }
 
@@ -1241,8 +1356,8 @@ public class MainActivity extends Activity {
                 } else {
                     startSave(src, arr, src.uri, "BIG сохранён");
                 }
-            } catch (Exception e) {
-                run("window.onSaveResult&&window.onSaveResult(false," + jsString("Ошибка сохранения: " + e.getMessage()) + ")");
+            } catch (Throwable e) {
+                run("window.onSaveResult&&window.onSaveResult(false," + jsString("Ошибка сохранения: " + errorText(e)) + ")");
             }
         }
 
@@ -1306,6 +1421,33 @@ public class MainActivity extends Activity {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_ADD_FOLDER);
         }
 
+        /** One bounded chunk of an added file, base64. "__ERROR__" + base64(message) on failure. */
+        @JavascriptInterface
+        public String readAddedChunk(int addId, int offset, int length) {
+            try {
+                return Base64.encodeToString(readAddedRange(addId, offset, length), Base64.NO_WRAP);
+            } catch (Throwable e) {
+                return "__ERROR__" + Base64.encodeToString(
+                        String.valueOf(errorText(e)).getBytes(java.nio.charset.StandardCharsets.UTF_8), Base64.NO_WRAP);
+            }
+        }
+
+        /** Added file: streamed from its source to a destination the user picks. */
+        @JavascriptInterface
+        public void extractAddedById(int addId, String suggestedName) {
+            try {
+                addedById(addId);
+                pendingExtractAddId = addId;
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/octet-stream");
+                i.putExtra(Intent.EXTRA_TITLE, suggestedName);
+                startActivityForResult(i, REQ_EXTRACT_ONE);
+            } catch (Throwable e) {
+                run("window.onExtractResult&&window.onExtractResult(false," + jsString("Ошибка: " + errorText(e)) + ")");
+            }
+        }
+
         /** Single entry from the archive, streamed to a file the user picks. */
         @JavascriptInterface
         public void extractEntryByIndex(int index, String suggestedName) {
@@ -1321,8 +1463,8 @@ public class MainActivity extends Activity {
                 i.setType("application/octet-stream");
                 i.putExtra(Intent.EXTRA_TITLE, suggestedName);
                 startActivityForResult(i, REQ_EXTRACT_ONE);
-            } catch (Exception e) {
-                run("window.onExtractResult&&window.onExtractResult(false," + jsString("Ошибка: " + e.getMessage()) + ")");
+            } catch (Throwable e) {
+                run("window.onExtractResult&&window.onExtractResult(false," + jsString("Ошибка: " + errorText(e)) + ")");
             }
         }
 
@@ -1348,15 +1490,17 @@ public class MainActivity extends Activity {
                 for (int i = 0; i < arr.length(); i++) {
                     org.json.JSONObject o = arr.getJSONObject(i);
                     String name = o.getString("name");
-                    if (o.has("b64")) {
+                    if (o.has("addId")) {
+                        pendingExtractAll.add(PendingItem.added(name, o.getInt("addId")));
+                    } else if (o.has("b64")) {
                         pendingExtractAll.add(new PendingItem(name, Base64.decode(o.getString("b64"), Base64.DEFAULT)));
                     } else {
                         pendingExtractAll.add(new PendingItem(name, o.optInt("index", -1)));
                     }
                 }
                 startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_EXTRACT_ALL_DEST);
-            } catch (Exception e) {
-                run("window.toast&&window.toast(" + jsString("Ошибка: " + e.getMessage()) + ")");
+            } catch (Throwable e) {
+                run("window.toast&&window.toast(" + jsString("Ошибка: " + errorText(e)) + ")");
             }
         }
     }
