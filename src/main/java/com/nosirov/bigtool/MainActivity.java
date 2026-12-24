@@ -170,6 +170,8 @@ public class MainActivity extends Activity {
     /** Free space that must remain after staging an archive or an entry. */
     private static final long SPACE_RESERVE = 16L * 1024 * 1024;
     private static final String STAGE_DIR = "staging";
+    /** Safety bound against runaway recursion only. Folders with many thousands of files are fine. */
+    private static final int MAX_FOLDER_ENTRIES = 500000;
     /** Staged copies left behind by a failed export are removed after this age. */
     private static final long STAGE_KEEP_MS = 7L * 24 * 60 * 60 * 1000;
 
@@ -399,7 +401,7 @@ public class MainActivity extends Activity {
     }
 
     private void recurseAdd(Uri treeUri, String docId, String relPath, List<AddedFile> out, int[] guard) throws Exception {
-        if (guard[0] > 4000) return;
+        if (guard[0] > MAX_FOLDER_ENTRIES) return;
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
         Cursor c = getContentResolver().query(childrenUri, new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -422,10 +424,11 @@ public class MainActivity extends Activity {
                     guard[0]++;
                     if (out.size() % 50 == 0) run("window.onAddProgress&&window.onAddProgress(" + out.size() + ",0)");
                 } catch (Throwable e) {
+                    guard[1]++;   // skipped: counted and reported to the user
                     saveLogException("ADD SKIPPED " + childRel, e);
                 }
             }
-            if (guard[0] > 4000) break;
+            if (guard[0] > MAX_FOLDER_ENTRIES) break;
         }
         c.close();
     }
@@ -1173,9 +1176,10 @@ public class MainActivity extends Activity {
                         run("window.onAddStart&&window.onAddStart(0)");
                         String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
                         List<AddedFile> out = new ArrayList<>();
-                        recurseAdd(treeUri, rootDocId, "", out, new int[]{0});
-                        saveLog("ADD FOLDER DONE | added=" + out.size());
-                        run("window.onFolderAdded&&window.onFolderAdded(" + addedJson(out) + ")");
+                        int[] guard = new int[]{0, 0};   // [0] entries seen, [1] skipped
+                        recurseAdd(treeUri, rootDocId, "", out, guard);
+                        saveLog("ADD FOLDER DONE | added=" + out.size() + " skipped=" + guard[1] + " seen=" + guard[0]);
+                        run("window.onFolderAdded&&window.onFolderAdded(" + addedJson(out) + "," + guard[1] + ")");
                     });
                     break;
                 }
