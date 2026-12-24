@@ -162,6 +162,7 @@ public class MainActivity extends Activity {
     private static final int REQ_ADD_FOLDER = 6;
     private static final int REQ_EXTRACT_ONE = 7;
     private static final int REQ_EXTRACT_ALL_DEST = 8;
+    private static final int REQ_STORAGE_PERMISSION = 9;
 
     /** Block size for every stream copy. Never more than this is held in RAM for copying. */
     private static final int COPY_BUF = 1024 * 1024;
@@ -455,6 +456,16 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_STORAGE_PERMISSION) {
+            boolean ok = grantResults.length > 0
+                    && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            run("window.onFileAccessChanged&&window.onFileAccessChanged(" + ok + ")");
+        }
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -582,6 +593,13 @@ public class MainActivity extends Activity {
 
     private Source currentSource() {
         return new Source(currentBigUri, currentBigIndex, currentBigMagic);
+    }
+
+    /** All-files access on Android 11+, read permission on older versions. */
+    private boolean hasAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
     }
 
     private void takePermission(Uri uri, boolean readWrite) {
@@ -1054,6 +1072,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode == RESULT_OK && data == null && requestCode == REQ_ADD_FILES) {
+            // Android delivered no file list: a selection that is too large for the system IPC limit
+            // (about 1 MB) is dropped silently. Say so instead of doing nothing.
+            saveLog("ADD FILES LOST | system returned RESULT_OK without data");
+            run("window.gmeHideProgress&&window.gmeHideProgress()");
+            run("window.toast&&window.toast(" + jsString("Система не передала список файлов. Слишком много файлов выбрано сразу: добавьте их папкой или пачками по 200.") + ")");
+            return;
+        }
         if (resultCode != RESULT_OK || data == null) {
             if (requestCode == REQ_CREATE_BIG) {
                 pendingBigManifest = null;
@@ -1452,6 +1478,85 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void addFolder() {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_ADD_FOLDER);
+        }
+
+        @JavascriptInterface
+        public boolean hasFileAccess() {
+            return hasAllFilesAccess();
+        }
+
+        /** Opens the system screen for all-files access (Android 11+) or asks for the read permission. */
+        @JavascriptInterface
+        public void requestFileAccess() {
+            runOnUiThread(() -> {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } else {
+                    requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_STORAGE_PERMISSION);
+                }
+            });
+        }
+
+        /** Lists one folder for the in-app browser: {"path":..,"items":[{name,path,dir,size}]} or {"error":..}. */
+        @JavascriptInterface
+        public String listDir(String path) {
+            try {
+                if (!hasAllFilesAccess()) return "{\"error\":\"no-access\"}";
+                File dir = new File(path == null || path.isEmpty() ? "/storage/emulated/0" : path);
+                if (!dir.isDirectory()) return "{\"error\":\"not-a-folder\"}";
+                File[] list = dir.listFiles();
+                if (list == null) return "{\"error\":\"unreadable\"}";
+                java.util.Arrays.sort(list, (a, b) -> {
+                    if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                    return a.getName().compareToIgnoreCase(b.getName());
+                });
+                org.json.JSONArray items = new org.json.JSONArray();
+                for (File f : list) {
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("name", f.getName());
+                    o.put("path", f.getAbsolutePath());
+                    o.put("dir", f.isDirectory());
+                    o.put("size", f.isFile() ? f.length() : 0L);
+                    items.put(o);
+                }
+                return new org.json.JSONObject().put("path", dir.getAbsolutePath()).put("items", items).toString();
+            } catch (Throwable e) {
+                return "{\"error\":" + jsonStr(errorText(e)) + "}";
+            }
+        }
+
+        /** Adds files chosen in the in-app browser. Only paths cross the bridge; nothing is read here. */
+        @JavascriptInterface
+        public void addFilePaths(final String json) {
+            background("ADD PATHS", () -> {
+                org.json.JSONArray arr = new org.json.JSONArray(json);
+                int total = arr.length();
+                saveLog("ADD PATHS RECEIVED | count=" + total);
+                run("window.onAddStart&&window.onAddStart(" + total + ")");
+                List<AddedFile> out = new ArrayList<>();
+                int skipped = 0;
+                long lastAt = 0;
+                for (int i = 0; i < total; i++) {
+                    String path = arr.getJSONObject(i).getString("path");
+                    try {
+                        File f = new File(path);
+                        if (!f.isFile() || !f.canRead()) throw new IOException("Не файл или нет доступа: " + path);
+                        out.add(registerAdded(Uri.fromFile(f), f.getName()));
+                    } catch (Throwable e) {
+                        skipped++;
+                        saveLogException("ADD SKIPPED " + path, e);
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastAt > 150 || i == total - 1) {
+                        lastAt = now;
+                        run("window.onAddProgress&&window.onAddProgress(" + (i + 1) + "," + total + ")");
+                    }
+                }
+                saveLog("ADD PATHS DONE | added=" + out.size() + " skipped=" + skipped);
+                run("window.onFilesAdded&&window.onFilesAdded(" + addedJson(out) + "," + skipped + ")");
+            });
         }
 
         /** One bounded chunk of an added file, base64. "__ERROR__" + base64(message) on failure. */
