@@ -417,7 +417,13 @@ public class MainActivity extends Activity {
                 recurseAdd(treeUri, childId, childRel, out, guard);
             } else {
                 Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId);
-                try { out.add(registerAdded(fileUri, childRel)); guard[0]++; } catch (Throwable e) { saveLogException("ADD SKIPPED " + childRel, e); }
+                try {
+                    out.add(registerAdded(fileUri, childRel));
+                    guard[0]++;
+                    if (out.size() % 50 == 0) run("window.onAddProgress&&window.onAddProgress(" + out.size() + ",0)");
+                } catch (Throwable e) {
+                    saveLogException("ADD SKIPPED " + childRel, e);
+                }
             }
             if (guard[0] > 4000) break;
         }
@@ -1009,6 +1015,7 @@ public class MainActivity extends Activity {
                 task.go();
             } catch (Throwable e) {
                 saveLogException(what + " FAILED", e);
+                run("window.gmeHideProgress&&window.gmeHideProgress()");
                 run("window.toast&&window.toast(" + jsString("Ошибка: " + errorText(e)) + ")");
             }
         });
@@ -1122,20 +1129,39 @@ public class MainActivity extends Activity {
                 }
                 case REQ_ADD_FILES: {
                     background("ADD FILES", () -> {
-                        List<AddedFile> out = new ArrayList<>();
+                        List<Uri> uris = new ArrayList<>();
                         if (data.getClipData() != null) {
                             int n = data.getClipData().getItemCount();
-                            for (int i = 0; i < n; i++) {
-                                Uri u = data.getClipData().getItemAt(i).getUri();
+                            for (int i = 0; i < n; i++) uris.add(data.getClipData().getItemAt(i).getUri());
+                        } else if (data.getData() != null) {
+                            uris.add(data.getData());
+                        }
+                        saveLog("ADD FILES RECEIVED | count=" + uris.size());
+                        if (uris.isEmpty()) {
+                            run("window.onFilesAdded&&window.onFilesAdded([],0)");
+                            return;
+                        }
+                        run("window.onAddStart&&window.onAddStart(" + uris.size() + ")");
+                        List<AddedFile> out = new ArrayList<>();
+                        int skipped = 0;
+                        long lastAt = 0;
+                        for (int i = 0; i < uris.size(); i++) {
+                            Uri u = uris.get(i);
+                            try {
                                 takePermission(u, false);
                                 out.add(registerAdded(u, nameFromUri(u)));
+                            } catch (Throwable e) {
+                                skipped++;
+                                saveLogException("ADD SKIPPED " + u, e);
                             }
-                        } else if (data.getData() != null) {
-                            Uri u = data.getData();
-                            takePermission(u, false);
-                            out.add(registerAdded(u, nameFromUri(u)));
+                            long now = System.currentTimeMillis();
+                            if (now - lastAt > 150 || i == uris.size() - 1) {
+                                lastAt = now;
+                                run("window.onAddProgress&&window.onAddProgress(" + (i + 1) + "," + uris.size() + ")");
+                            }
                         }
-                        run("window.onFilesAdded&&window.onFilesAdded(" + addedJson(out) + ")");
+                        saveLog("ADD FILES DONE | added=" + out.size() + " skipped=" + skipped);
+                        run("window.onFilesAdded&&window.onFilesAdded(" + addedJson(out) + "," + skipped + ")");
                     });
                     break;
                 }
@@ -1143,9 +1169,12 @@ public class MainActivity extends Activity {
                     final Uri treeUri = data.getData();
                     takePermission(treeUri, false);
                     background("ADD FOLDER", () -> {
+                        saveLog("ADD FOLDER RECEIVED | " + treeUri);
+                        run("window.onAddStart&&window.onAddStart(0)");
                         String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
                         List<AddedFile> out = new ArrayList<>();
                         recurseAdd(treeUri, rootDocId, "", out, new int[]{0});
+                        saveLog("ADD FOLDER DONE | added=" + out.size());
                         run("window.onFolderAdded&&window.onFolderAdded(" + addedJson(out) + ")");
                     });
                     break;
