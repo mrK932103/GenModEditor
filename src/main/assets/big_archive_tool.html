@@ -5082,13 +5082,15 @@ body.light #strModal .strClose {
     if(n===0 && sk===0) toast('Файлы не выбраны');
     else toast('Добавлено: '+n+(sk?', пропущено: '+sk:''));
   };
-  window.onFolderAdded=function(list){
+  window.onFolderAdded=function(list,skipped){
     hideAddProgress();
     const prefix=window._addFilesPrefix||'';
     (list||[]).forEach(function(it){ entries.push({name:(prefix?prefix+'/':'')+it.name, size:Number(it.size)||0, _addId:Number(it.addId), data:new Uint8Array(0), lazy:true, modified:true}); });
     window._addFilesPrefix='';
     render();
-    toast((list&&list.length)?'Добавлено файлов: '+list.length:'В папке нет файлов');
+    const n=(list?list.length:0), sk=Number(skipped)||0;
+    if(n===0 && sk===0) toast('В папке нет файлов');
+    else toast('Добавлено файлов: '+n+(sk?', пропущено: '+sk:''));
   };
   window.addFolder=function(prefix){ window._addFilesPrefix=prefix||''; Android.addFolder(); };
 
