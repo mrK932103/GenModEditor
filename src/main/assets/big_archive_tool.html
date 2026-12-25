@@ -2313,6 +2313,9 @@ function addFiles(prefix=''){
    $('addInput').click();
  };
  $('addDir').onclick=()=>{closeDialog();addFolder(prefix)}
+ // In the Android app the system picker dropped large selections, so the option is removed there.
+ // The in-app list (addList) replaces it. Browsers without the app keep the picker.
+ if(window.Android){const o=$('addOne'); if(o) o.remove();}
 }
 $('addInput').onchange=async e=>{let prefix=e.target.dataset.prefix||'';for(let f of e.target.files)entries.push({name:(prefix?prefix+'/':'')+f.name,data:new Uint8Array(await f.arrayBuffer()),modified:true});render();e.target.value='';e.target.dataset.prefix=''};
 $('dirInput').onchange=async e=>{let prefix=e.target.dataset.prefix||'';for(let f of e.target.files){let rel=f.webkitRelativePath||f.name;entries.push({name:(prefix?prefix+'/':'')+rel,data:new Uint8Array(await f.arrayBuffer()),modified:true})}render();e.target.value='';e.target.dataset.prefix=''};
